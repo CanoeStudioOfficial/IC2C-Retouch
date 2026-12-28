@@ -8,28 +8,42 @@ import com.google.gson.internal.Streams;
 import com.google.gson.stream.JsonReader;
 import com.google.gson.stream.JsonToken;
 import com.google.gson.stream.JsonWriter;
+import net.minecraftforge.common.config.Configuration;
+import net.minecraftforge.event.world.WorldEvent;
+import net.minecraftforge.fml.common.gameevent.TickEvent;
+import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
 
+import javax.imageio.ImageIO;
+import java.awt.image.BufferedImage;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.io.Reader;
 import java.io.StringWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 /**
- * Keeps IC2Classic's generated recipe config JSON files bounded and avoids
- * needlessly rewriting them on every launch.
+ * Runtime hooks called from the coremod transformer.
+ *
+ * <p>Keeps IC2Classic's generated recipe config JSON files bounded, tracks
+ * registered recipe IDs, and batches configuration saves.</p>
  */
-public final class RetouchRecipeJsonHelper {
+public final class RetouchHooks {
 
     private static final String CRAFTING_RECIPE_FILE = "ic2craftingRecipes.json";
     private static final String MACHINE_RECIPE_FILE = "ic2machineRecipes.json";
@@ -38,12 +52,17 @@ public final class RetouchRecipeJsonHelper {
     private static final Map<String, Set<String>> ACTIVE_MACHINE = new HashMap<String, Set<String>>();
     private static final ThreadLocal<String> CURRENT_MACHINE_TYPE = new ThreadLocal<String>();
 
-    private RetouchRecipeJsonHelper() {
+    private static final Set<Configuration> PENDING_CONFIGS =
+            Collections.newSetFromMap(new IdentityHashMap<Configuration, Boolean>());
+    private static volatile long lastConfigChange;
+
+    public RetouchHooks() {
     }
 
-    public static void reset() {
+    public static void resetTracking() {
         ACTIVE_CRAFTING.clear();
         ACTIVE_MACHINE.clear();
+        CURRENT_MACHINE_TYPE.remove();
     }
 
     public static void markCraftingActive(String id) {
@@ -75,6 +94,30 @@ public final class RetouchRecipeJsonHelper {
             ACTIVE_MACHINE.put(type, keys);
         }
         keys.add(key);
+    }
+
+    /**
+     * Iterative replacement for IC2Classic's recursive duplicate-ID search.
+     */
+    public static String getUniqueRecipeId(Set<String> ids, String base, int index) {
+        int i = index;
+        String candidate = i > 0 ? base + "_" + i : base;
+        while (ids.contains(candidate)) {
+            i++;
+            candidate = base + "_" + i;
+        }
+        ids.add(candidate);
+        markMachineActive(candidate);
+        return candidate;
+    }
+
+    /**
+     * Content-based ID for recipes loaded from customMachineRecipes.json, so
+     * editing the list no longer shifts the IDs of following recipes.
+     */
+    public static String customRecipeId(JsonObject value) {
+        int hash = value == null ? 0 : value.toString().hashCode();
+        return "customRecipe_" + Integer.toHexString(hash);
     }
 
     public static JsonObject readJson(File file) {
@@ -141,10 +184,21 @@ public final class RetouchRecipeJsonHelper {
         return result;
     }
 
-    public static void pruneAndSaveCrafting(JsonObject obj, File file) {
-        if (obj == null) {
+    public static void saveRecipeInfo(File baseFolder, JsonObject crafting, JsonObject machine) {
+        if (baseFolder == null) {
             return;
         }
+        if (crafting != null) {
+            pruneCrafting(crafting);
+            writeIfChanged(crafting, new File(baseFolder, CRAFTING_RECIPE_FILE));
+        }
+        if (machine != null) {
+            pruneMachine(machine);
+            writeIfChanged(machine, new File(baseFolder, MACHINE_RECIPE_FILE));
+        }
+    }
+
+    private static void pruneCrafting(JsonObject obj) {
         Iterator<Map.Entry<String, JsonElement>> iterator = obj.entrySet().iterator();
         while (iterator.hasNext()) {
             Map.Entry<String, JsonElement> entry = iterator.next();
@@ -152,28 +206,28 @@ public final class RetouchRecipeJsonHelper {
                 iterator.remove();
             }
         }
-        writeIfChanged(obj, file);
     }
 
-    public static void pruneAndSaveMachine(JsonObject obj, File file) {
-        if (obj == null) {
-            return;
-        }
-        for (Map.Entry<String, JsonElement> typeEntry : obj.entrySet()) {
-            Set<String> active = ACTIVE_MACHINE.get(typeEntry.getKey());
-            if (active == null || !typeEntry.getValue().isJsonObject()) {
+    private static void pruneMachine(JsonObject obj) {
+        Iterator<Map.Entry<String, JsonElement>> typeIterator = obj.entrySet().iterator();
+        while (typeIterator.hasNext()) {
+            Map.Entry<String, JsonElement> typeEntry = typeIterator.next();
+            if (!typeEntry.getValue().isJsonObject()) {
                 continue;
             }
+            Set<String> active = ACTIVE_MACHINE.get(typeEntry.getKey());
             JsonObject typeObject = typeEntry.getValue().getAsJsonObject();
             Iterator<Map.Entry<String, JsonElement>> iterator = typeObject.entrySet().iterator();
             while (iterator.hasNext()) {
                 Map.Entry<String, JsonElement> entry = iterator.next();
-                if (isTrue(entry.getValue()) && !active.contains(entry.getKey())) {
+                if (isTrue(entry.getValue()) && (active == null || !active.contains(entry.getKey()))) {
                     iterator.remove();
                 }
             }
+            if (typeObject.size() == 0) {
+                typeIterator.remove();
+            }
         }
-        writeIfChanged(obj, file);
     }
 
     private static boolean isTrue(JsonElement element) {
@@ -233,6 +287,80 @@ public final class RetouchRecipeJsonHelper {
             }
         } catch (Exception e) {
             return false;
+        }
+    }
+
+    /**
+     * Replaces IC2Config.setValue(...)'s immediate Configuration.save() with a
+     * batched save, so dragging a slider or syncing many values does not
+     * rewrite ic2.cfg on every change.
+     */
+    public static void requestConfigSave(Configuration config) {
+        if (config == null) {
+            return;
+        }
+        synchronized (PENDING_CONFIGS) {
+            PENDING_CONFIGS.add(config);
+            lastConfigChange = System.currentTimeMillis();
+        }
+    }
+
+    public static void flushConfigsNow() {
+        List<Configuration> toSave;
+        synchronized (PENDING_CONFIGS) {
+            if (PENDING_CONFIGS.isEmpty()) {
+                return;
+            }
+            toSave = new ArrayList<Configuration>(PENDING_CONFIGS);
+            PENDING_CONFIGS.clear();
+        }
+        for (Configuration config : toSave) {
+            try {
+                config.save();
+            } catch (Exception e) {
+                e.printStackTrace();
+            }
+        }
+    }
+
+    private static void flushIfIdle() {
+        boolean shouldFlush;
+        synchronized (PENDING_CONFIGS) {
+            shouldFlush = !PENDING_CONFIGS.isEmpty()
+                    && System.currentTimeMillis() - lastConfigChange >= 500L;
+        }
+        if (shouldFlush) {
+            flushConfigsNow();
+        }
+    }
+
+    @SubscribeEvent
+    public void onClientTick(TickEvent.ClientTickEvent event) {
+        if (event.phase == TickEvent.Phase.END) {
+            flushIfIdle();
+        }
+    }
+
+    @SubscribeEvent
+    public void onServerTick(TickEvent.ServerTickEvent event) {
+        if (event.phase == TickEvent.Phase.END) {
+            flushIfIdle();
+        }
+    }
+
+    @SubscribeEvent
+    public void onWorldUnload(WorldEvent.Unload event) {
+        flushConfigsNow();
+    }
+
+    public static BufferedImage readAndCloseImage(InputStream stream) throws IOException {
+        if (stream == null) {
+            return null;
+        }
+        try {
+            return ImageIO.read(stream);
+        } finally {
+            stream.close();
         }
     }
 }
