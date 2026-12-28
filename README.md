@@ -1,21 +1,73 @@
 # IC2C-Retouch
-_For Kotlin see [TemplateDevEnvKt](https://github.com/CleanroomMC/TemplateDevEnvKt)_
 
-Template workspace for modding Minecraft 1.12.2. Licensed under MIT, it is made for public use.
+针对 **IC2Classic 1.12.2 1.5.15** 的运行时修复补丁，使用 **Core ASM** 实现，不依赖 Mixin。
 
-This template runs on **Java 25**, **Gradle 9.7.0** + **[RetroFuturaGradle](https://github.com/GTNewHorizons/RetroFuturaGradle) 2.0.3** + **Forge 14.23.5.2847**.
+## 这个补丁主要干嘛
 
-With **coremod and mixin support** that is easy to configure.
+IC2C 会在 `config/ic2/` 下生成配方配置文件，并记录大量配方 ID。旧版本残留、整合包更新或附加模组使用不稳定 ID 时，`ic2craftingRecipes.json` 和 `ic2machineRecipes.json` 里的过期 `true` 条目不会清理，文件会越来越大。每次启动 IC2C 都会把整个文件读成字符串再解析，文件大时会增加启动时间、内存峰值，极端情况下导致内存不足。
 
-### Instructions:
+本补丁在不替换 IC2C 配方系统、不改变内置配方、不破坏 addon/存档兼容性的前提下，修复这个问题，并顺带修补几个 IC2C 本身的设计缺陷。
 
-1. Click `use this template` at the top.
-2. Clone the repository that you have created with this template to your local machine.
-3. Make sure IDEA is using Java 25 for Gradle before you sync the project. Verify this by going to IDEA's `Settings > Build, Execution, Deployment > Build Tools > Gradle > Gradle JVM`.
-4. Open the project folder in IDEA. When prompted, click "Load Gradle Project" as it detects the `build.gradle`, if you weren't prompted, right-click the project's `build.gradle` in IDEA, select `Link Gradle Project`, after completion, hit `Refresh All` in the gradle tab on the right.
-5. Run gradle tasks such as `runClient` and `runServer` in the IDEA gradle tab, or use the auto-imported run configurations like `1. Run Client`.
+## 主要修复内容
 
-### Notes:
-- Dependencies script in [gradle/scripts/dependencies.gradle](gradle/scripts/dependencies.gradle), explanations are commented in the file.
-- Publishing script in [gradle/scripts/publishing.gradle](gradle/scripts/publishing.gradle).
-- When writing Mixins on IntelliJ, it is advisable to use latest [MinecraftDev Fork for RetroFuturaGradle](https://github.com/eigenraven/MinecraftDev/releases).
+### 1. 配方配置 JSON 读取与清理
+
+涉及文件：
+
+- `config/ic2/ic2craftingRecipes.json`
+- `config/ic2/ic2machineRecipes.json`
+
+修改内容：
+
+- 加载时流式读取，不再把整个文件读成字符串；
+- 只保留 `false`（用户禁用）条目，跳过 `true` 默认条目，避免旧文件整体进入内存；
+- 保存时清理本次启动未注册到的过期 `true` 条目；
+- 所有 `false` 禁用项始终保留，配方禁用功能不变；
+- 内容没有变化时不重写文件；
+- 统一使用 UTF-8 读写。
+
+### 2. 禁用旧版 RecipeResolver 输出
+
+IC2C 1.5.15 中 `RecipeResolver.init()` 已经是空实现，但 `RecipeResolver.resolve()` 仍可能生成大量 `config/ic2/recipes/*.json`。本补丁将 `resolve()` 置空，避免重新生成这类文件；旧目录可以手动删除，不影响运行。
+
+### 3. 声音分类音量配置修复
+
+修复 `AudioManagerClient.updateSoundType` 中三个分支都错误写入 `masterVolume` 的问题。现在会正确保存对应分类的音量。
+
+### 4. 配置保存批量化
+
+`IC2Config.setValue` 原来每次修改一个值都会立刻重写 `ic2.cfg`，拖动音量滑块或同步配置时会频繁写盘。现在改为记录待保存配置：
+
+- 等待约 500ms 空闲后批量保存；
+- 世界卸载或服务器停止时强制保存。
+
+### 5. RecipeInputIgnoreNBT 哈希修复
+
+`RecipeInputIgnoreNBT` 计算配方 ID 时原来仍然把 NBT 算进去，和类名语义不一致。现在该分支不再读取 NBT，配方 ID 不再受 NBT 影响。
+
+### 6. 机器配方 ID 稳定化
+
+- `RecipeManager.getRecipeID` 改为迭代实现，避免递归栈溢出；
+- `customMachineRecipes.json` 中的自定义机器配方 ID 从固定 `customRecipe` / `customRecipe_N` 改为基于内容的 `customRecipe_<hash>`，不再因为插入或删除配方导致后续 ID 整体偏移。
+
+### 7. 贴图资源流关闭
+
+`SubIconManager.loadSheet` 读取贴图后现在会关闭 `InputStream`，避免反复重载资源时泄漏文件句柄。
+
+## 实现方式
+
+- 入口：`com.canoestudio.ic2cretouch.asm.IC2CRetouchCorePlugin`
+- 转换器：`com.canoestudio.ic2cretouch.asm.IC2CRetouchTransformer`
+- 运行时逻辑：`com.canoestudio.ic2cretouch.RetouchHooks`
+- 构建配置：`use_mixins = false`，`is_coremod = true`
+
+ASM 只负责在目标类方法上接线，具体逻辑放在 Java 辅助类中，尽量降低对 IC2C 原实现的侵入。
+
+## 兼容性说明
+
+- 目标版本为 **IC2Classic 1.12.2 1.5.15**；其他版本方法签名可能不同，需要重新核对。
+- 不替换 IC2C 的 `ClassicRecipes`、`IMachineRecipeList`、`AdvRecipeBase` 等核心对象，保留原有 API 和存档兼容。
+- 原版工作台里的 IC2C 机器合成配方本身是 Forge `IRecipe`，CraftTweaker 的 `recipes.remove` / `recipes.addShaped` 可以直接操作；本补丁不会改变这一点。
+- IC2C 机器加工配方仍然使用 `ClassicRecipes` 自己的管理器，不在 Forge 配方注册表里，CraftTweaker 通用 `recipes.remove` 不能直接修改；需要继续使用 `ic2machineRecipes.json` 的 `false` 禁用项，或后续单独做 CraftTweaker 桥接。
+- 由于自定义机器配方 ID 改为内容哈希，之前 `ic2machineRecipes.json` 中针对 `customRecipe` / `customRecipe_N` 的禁用项需要重新禁用一次；旧的 `false` 条目本身不会被删除。
+- `config/ic2/recipes` 旧目录不会被加载，可以手动删除。
