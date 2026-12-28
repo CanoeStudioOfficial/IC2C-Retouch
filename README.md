@@ -1,4 +1,4 @@
-## TemplateDevEnv
+# IC2C-Retouch
 _For Kotlin see [TemplateDevEnvKt](https://github.com/CleanroomMC/TemplateDevEnvKt)_
 
 Template workspace for modding Minecraft 1.12.2. Licensed under MIT, it is made for public use.
