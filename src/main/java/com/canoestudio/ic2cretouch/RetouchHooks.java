@@ -8,10 +8,13 @@ import com.google.gson.internal.Streams;
 import com.google.gson.stream.JsonReader;
 import com.google.gson.stream.JsonToken;
 import com.google.gson.stream.JsonWriter;
+import net.minecraft.item.crafting.IRecipe;
+import net.minecraft.util.ResourceLocation;
 import net.minecraftforge.common.config.Configuration;
 import net.minecraftforge.event.world.WorldEvent;
 import net.minecraftforge.fml.common.gameevent.TickEvent;
 import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
+import net.minecraftforge.fml.common.registry.ForgeRegistries;
 
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
@@ -109,6 +112,30 @@ public final class RetouchHooks {
         ids.add(candidate);
         markMachineActive(candidate);
         return candidate;
+    }
+
+    /**
+     * Filters out crafting recipes that CraftTweaker removed from the Forge
+     * recipe registry, so consumers of ClassicRecipes.advCrafting no longer see
+     * stale IC2C recipes.
+     */
+    public static List filterAdvRecipes(List recipes) {
+        List result = new ArrayList();
+        if (recipes == null) {
+            return result;
+        }
+        for (Object obj : recipes) {
+            if (!(obj instanceof IRecipe)) {
+                result.add(obj);
+                continue;
+            }
+            IRecipe recipe = (IRecipe) obj;
+            ResourceLocation name = recipe.getRegistryName();
+            if (name != null && ForgeRegistries.RECIPES.getValue(name) == recipe) {
+                result.add(obj);
+            }
+        }
+        return result;
     }
 
     /**

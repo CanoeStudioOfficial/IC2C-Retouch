@@ -38,6 +38,9 @@ public final class IC2CRetouchTransformer implements IClassTransformer {
             if ("ic2.core.item.recipe.AdvRecipeBase".equals(className)) {
                 return transformAdvRecipeBase(basicClass);
             }
+            if ("ic2.core.item.recipe.AdvancedRecipeManager".equals(className)) {
+                return transformAdvancedRecipeManager(basicClass);
+            }
             if ("ic2.core.block.machine.recipes.managers.RecipeManager".equals(className)) {
                 return transformRecipeManager(basicClass);
             }
@@ -175,6 +178,24 @@ public final class IC2CRetouchTransformer implements IClassTransformer {
             return bytes;
         }
         LOG.info("Patched ic2.core.item.recipe.AdvRecipeBase (crafting tracking and IgnoreNBT hash)");
+        return write(node);
+    }
+
+    private static byte[] transformAdvancedRecipeManager(byte[] bytes) {
+        ClassNode node = read(bytes);
+        MethodNode getRecipes = method(node, "getRecipes", "()Ljava/util/List;");
+        if (getRecipes == null) {
+            LOG.warn("AdvancedRecipeManager.getRecipes not found");
+            return bytes;
+        }
+        clearBody(getRecipes);
+        getRecipes.instructions.add(new VarInsnNode(Opcodes.ALOAD, 0));
+        getRecipes.instructions.add(new FieldInsnNode(Opcodes.GETFIELD,
+                "ic2/core/item/recipe/AdvancedRecipeManager", "list", "Ljava/util/List;"));
+        getRecipes.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, HOOKS,
+                "filterAdvRecipes", "(Ljava/util/List;)Ljava/util/List;", false));
+        getRecipes.instructions.add(new InsnNode(Opcodes.ARETURN));
+        LOG.info("Patched ic2.core.item.recipe.AdvancedRecipeManager (filter removed crafting recipes)");
         return write(node);
     }
 

@@ -54,6 +54,11 @@ IC2C 1.5.15 中 `RecipeResolver.init()` 已经是空实现，但 `RecipeResolver
 
 `SubIconManager.loadSheet` 读取贴图后现在会关闭 `InputStream`，避免反复重载资源时泄漏文件句柄。
 
+### 8. CraftTweaker 与 JEI 配方同步
+
+- 模组依赖声明 `after:ic2;before:crafttweaker`，确保 IC2C 先注册配方，CraftTweaker 再执行 `recipes.remove` / `recipes.add`，最后 JEI 构建配方列表；避免 CraftTweaker 的删除动作发生在 IC2C 注册配方之前，导致 JEI 继续显示未修改的旧配方。
+- `AdvancedRecipeManager.getRecipes()` 返回前会过滤掉已经从 `ForgeRegistries.RECIPES` 移除的配方，避免 `ClassicRecipes.advCrafting.getRecipes()` 继续暴露被 CraftTweaker 移除的旧配方。
+
 ## 实现方式
 
 - 入口：`com.canoestudio.ic2cretouch.asm.IC2CRetouchCorePlugin`
@@ -66,8 +71,10 @@ ASM 只负责在目标类方法上接线，具体逻辑放在 Java 辅助类中�
 ## 兼容性说明
 
 - 目标版本为 **IC2Classic 1.12.2 1.5.15**；其他版本方法签名可能不同，需要重新核对。
+- **仅适用于 IC2Classic**，不兼容 IC2 Experimental（IC2 实验版）或其他 IC2 分支。两者虽然都可能使用 `ic2` 作为 modid，但类结构和配方实现不同，本补丁针对的是 IC2Classic 的 `ic2.core.item.recipe.AdvRecipeBase`、`ic2.core.block.machine.recipes.managers.RecipeManager` 等类，不能用于 IC2 Experimental。
 - 不替换 IC2C 的 `ClassicRecipes`、`IMachineRecipeList`、`AdvRecipeBase` 等核心对象，保留原有 API 和存档兼容。
-- 原版工作台里的 IC2C 机器合成配方本身是 Forge `IRecipe`，CraftTweaker 的 `recipes.remove` / `recipes.addShaped` 可以直接操作；本补丁不会改变这一点。
+- 原版工作台里的 IC2C 机器合成配方本身是 Forge `IRecipe`，CraftTweaker 的 `recipes.remove` / `recipes.addShaped` 可以直接操作；本补丁会调整加载顺序并同步 JEI，不会替换 `AdvRecipeBase`。
+- IC2C 的机器物品注册名和 Forge 配方名会被 Forge 转为小写，例如 `<ic2:blockmachinelv:3>` 是 Macerator，配方名应写 `ic2:shaped_tile.blockmacerator_127744036`，不要使用大写 `blockMachineLV` / `blockMacerator`。
 - IC2C 机器加工配方仍然使用 `ClassicRecipes` 自己的管理器，不在 Forge 配方注册表里，CraftTweaker 通用 `recipes.remove` 不能直接修改；需要继续使用 `ic2machineRecipes.json` 的 `false` 禁用项，或后续单独做 CraftTweaker 桥接。
 - 由于自定义机器配方 ID 改为内容哈希，之前 `ic2machineRecipes.json` 中针对 `customRecipe` / `customRecipe_N` 的禁用项需要重新禁用一次；旧的 `false` 条目本身不会被删除。
 - `config/ic2/recipes` 旧目录不会被加载，可以手动删除。
